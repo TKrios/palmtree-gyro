@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  test-and-lint:
+    name: Test & Clippy (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --all-targets
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  build-windows:
+    name: Build Windows x64 DLL (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-msvc
+      - name: Build release DLL
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/palmtree_gyro.dll dist/
+          Copy-Item config/palmtree_gyro.ini dist/
+          Copy-Item README.md dist/
+          Copy-Item LICENSE dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: palmtree-gyro-win64
+          path: dist/
