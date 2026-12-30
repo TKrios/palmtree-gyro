@@ -81,6 +81,7 @@ pub const WEAPON_UNARMED: u32 = 0xA271_9263;
 pub const WEAPON_BINOCULARS: u32 = 0x316C_3F7E;
 pub const WEAPON_FLASHLIGHT: u32 = 0x44E7_75A3;
 pub const WEAPON_FISHING_ROD: u32 = 0x6260_CDB7;
+pub const WEAPON_FISHING_ROD_ALT: u32 = 0xCCCA_787D;
 pub const WEAPON_MOLOTOV: u32 = 0x5D20_01C8;
 pub const WEAPON_FLASH_GRENADE: u32 = 0x4D00_BD75;
 pub const WEAPON_STICKY_BOMB: u32 = 0x29D7_F359;
@@ -106,7 +107,10 @@ pub fn classify_weapon(weapon_hash: u32, fire_type: u32) -> WeaponClass {
         return WeaponClass::Binoculars;
     }
     // Exclude non-weapon gadgets before checking fire_type (fishing rod lure casts can match 2..=5).
-    if matches!(weapon_hash, WEAPON_FISHING_ROD | WEAPON_FLASHLIGHT) {
+    if matches!(
+        weapon_hash,
+        WEAPON_FISHING_ROD | WEAPON_FISHING_ROD_ALT | WEAPON_FLASHLIGHT
+    ) {
         return WeaponClass::MeleeOrGadget;
     }
     if matches!(
@@ -153,7 +157,7 @@ pub fn evaluate_aim_eligibility(snap: &GameSnapshot, cfg: &Config, hotkey_enable
         || snap.in_vehicle
         || snap.block_locked
         || snap.minigame_active
-        || snap.weapon_hash == WEAPON_FISHING_ROD
+        || matches!(snap.weapon_hash, WEAPON_FISHING_ROD | WEAPON_FISHING_ROD_ALT)
         || cfg.is_weapon_blocked(snap.weapon_hash)
     {
         return false;
@@ -290,8 +294,8 @@ mod tests {
 
         // Valid on-foot firearm aim (including partial trigger >= threshold).
         assert!(evaluate_aim_eligibility(&ok, &cfg, true));
-        assert!(evaluate_aim_eligibility(&GameSnapshot { aim_value: Some(0.25), ..ok }, &cfg, true));
-        assert!(!evaluate_aim_eligibility(&GameSnapshot { aim_value: Some(0.24), ..ok }, &cfg, true));
+        assert!(evaluate_aim_eligibility(&GameSnapshot { aim_value: Some(0.05), ..ok }, &cfg, true));
+        assert!(!evaluate_aim_eligibility(&GameSnapshot { aim_value: Some(0.04), ..ok }, &cfg, true));
 
         // Unarmed (e.g. NPC focus / dialogue) and melee must stay OFF.
         assert!(!evaluate_aim_eligibility(&GameSnapshot { weapon: WeaponClass::Unarmed, ..ok }, &cfg, true));
@@ -314,9 +318,11 @@ mod tests {
         // Fishing rod, active minigames, and custom blocked_weapons always disable gyro
         // even if require_weapon = false.
         let no_req = Config { require_weapon: false, ..cfg };
-        let rod = GameSnapshot { weapon_hash: WEAPON_FISHING_ROD, ..ok };
-        assert!(!evaluate_aim_eligibility(&rod, &cfg, true));
-        assert!(!evaluate_aim_eligibility(&rod, &no_req, true));
+        for rod_hash in [WEAPON_FISHING_ROD, WEAPON_FISHING_ROD_ALT] {
+            let rod = GameSnapshot { weapon_hash: rod_hash, ..ok };
+            assert!(!evaluate_aim_eligibility(&rod, &cfg, true));
+            assert!(!evaluate_aim_eligibility(&rod, &no_req, true));
+        }
 
         let minigame = GameSnapshot { minigame_active: true, ..ok };
         assert!(!evaluate_aim_eligibility(&minigame, &cfg, true));
@@ -368,6 +374,7 @@ mod tests {
         // Fishing rod & flashlight must stay MeleeOrGadget for every fire_type.
         for fire_type in 0..=5 {
             assert_eq!(classify_weapon(WEAPON_FISHING_ROD, fire_type), WeaponClass::MeleeOrGadget);
+            assert_eq!(classify_weapon(WEAPON_FISHING_ROD_ALT, fire_type), WeaponClass::MeleeOrGadget);
             assert_eq!(classify_weapon(WEAPON_FLASHLIGHT, fire_type), WeaponClass::MeleeOrGadget);
         }
         assert_eq!(classify_weapon(0x1234_5678, 2), WeaponClass::AimableWeapon); // bullets

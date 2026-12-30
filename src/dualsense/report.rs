@@ -271,6 +271,12 @@ where
     paths.sort_by_key(|p| is_bluetooth_path(&path_str(p)));
 }
 
+/// Returns `true` when `now_ms` is outside the debounce cooldown after `last_ms` (`0` = never triggered).
+#[inline]
+pub fn debounce_elapsed(last_ms: u64, now_ms: u64, cooldown_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= cooldown_ms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +445,14 @@ mod tests {
         sort_paths_usb_first(&mut paths, |s| s.clone());
         assert!(!is_bluetooth_path(&paths[0]));
         assert!(is_bluetooth_path(&paths[1]));
+    }
+
+    #[test]
+    fn mute_debounce_cooldown_blocks_rapid_retriggers() {
+        assert!(debounce_elapsed(0, 1, 250));
+        assert!(!debounce_elapsed(1_000, 1_000, 250));
+        assert!(!debounce_elapsed(1_000, 1_249, 250));
+        assert!(debounce_elapsed(1_000, 1_250, 250));
+        assert!(debounce_elapsed(1_000, 1_500, 250));
     }
 }

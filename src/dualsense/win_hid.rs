@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,9 +29,9 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResultEx, OVERLAPP
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::report::{
-    FEATURE_ID_CALIBRATION, FEATURE_ID_PAIRING, ParseOutcome, TimestampTracker, is_bluetooth_path,
-    parse_calibration_0x05, parse_input_report, parse_pairing_mac, parse_serial_mac,
-    sort_paths_usb_first,
+    FEATURE_ID_CALIBRATION, FEATURE_ID_PAIRING, ParseOutcome, TimestampTracker, debounce_elapsed,
+    is_bluetooth_path, parse_calibration_0x05, parse_input_report, parse_pairing_mac,
+    parse_serial_mac, sort_paths_usb_first,
 };
 use super::{DualSenseModel, ImuCalibration, ImuSample};
 use crate::config::{ControllerToggle, LIVE_CONFIG, watcher::ConfigWatcher};
@@ -40,6 +40,7 @@ use crate::log;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const READ_TIMEOUT_MS: u32 = 500;
+const MUTE_DEBOUNCE_MS: u64 = 250;
 
 /// Latest analog L2 trigger reading (0.0..=1.0) from HID fallback when game actions can't resolve.
 static HID_L2_BITS: AtomicU32 = AtomicU32::new(0);
@@ -49,6 +50,8 @@ static CONNECTED_COUNT: AtomicU32 = AtomicU32::new(0);
 static AIMING_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Edge-triggered DualSense controller toggle request (e.g. Mic Mute button).
 static PAD_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Process-wide timestamp (monotonic ms, `0` = never) of the last queued Mute toggle.
+static LAST_MUTE_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 /// Shutdown signal for scanner and reader threads.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static NEXT_PAD_ID: AtomicU64 = AtomicU64::new(1);
@@ -71,6 +74,30 @@ pub fn set_aiming_active(active: bool) {
 
 pub fn take_pad_toggle_pressed() -> bool {
     PAD_TOGGLE_PENDING.swap(false, Ordering::AcqRel)
+}
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn try_queue_mute_toggle() -> bool {
+    let now_ms = monotonic_ms();
+    let mut last = LAST_MUTE_TOGGLE_MS.load(Ordering::Acquire);
+    loop {
+        if !debounce_elapsed(last, now_ms, MUTE_DEBOUNCE_MS) {
+            return false;
+        }
+        match LAST_MUTE_TOGGLE_MS.compare_exchange_weak(
+            last,
+            now_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
 }
 
 pub fn hid_l2_analog() -> f32 {
@@ -131,6 +158,7 @@ pub fn stop() {
     STOPPING.store(true, Ordering::Release);
     AIMING_ACTIVE.store(false, Ordering::Release);
     PAD_TOGGLE_PENDING.store(false, Ordering::Relaxed);
+    LAST_MUTE_TOGGLE_MS.store(0, Ordering::Relaxed);
     wake_scan();
 
     // Cancel all in-flight overlapped reads immediately.
@@ -586,8 +614,10 @@ fn reader_loop(
                 if mute_rising
                     && cfg.controller_toggle == ControllerToggle::Mute
                     && crate::game::state::is_window_focused()
+                    && try_queue_mute_toggle()
                 {
                     PAD_TOGGLE_PENDING.store(true, Ordering::Release);
+                    log::debug("hid: DualSense Mute button pressed (queued gyro toggle)");
                 }
 
                 let sample = ImuSample {

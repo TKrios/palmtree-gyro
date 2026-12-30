@@ -117,7 +117,7 @@ impl Default for Config {
             smoothing_threshold_rad_s: 0.15,
             auto_calibrate_drift: true,
 
-            aim_threshold: 0.25,
+            aim_threshold: 0.05,
             ads_settle_ms: 40,
             require_weapon: true,
             allow_binoculars: false,
@@ -264,7 +264,7 @@ impl SharedConfig {
             smoothing_threshold_rad_s: AtomicU32::new(0.15f32.to_bits()),
             auto_calibrate_drift: AtomicBool::new(true),
 
-            aim_threshold: AtomicU32::new(0.25f32.to_bits()),
+            aim_threshold: AtomicU32::new(0.05f32.to_bits()),
             ads_settle_ms: AtomicU32::new(40),
             require_weapon: AtomicBool::new(true),
             allow_binoculars: AtomicBool::new(false),

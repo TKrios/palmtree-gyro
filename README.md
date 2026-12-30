@@ -81,7 +81,7 @@ Edit `palmtree_gyro.ini` beside `palmtree_gyro.dll` at any time — changes hot-
 
 | Key | Default | Range / Values | Description |
 | --- | --- | --- | --- |
-| `aim_threshold` | `0.25` | `0.05`–`1.0` | Minimum resolved aim action value required to engage gyro. |
+| `aim_threshold` | `0.05` | `0.05`–`1.0` | Minimum resolved aim action value required to engage gyro. |
 | `ads_settle_ms` | `40` | `0`–`200` | Delay (ms) after entering ADS before gyro engages, absorbing trigger-pull bump. |
 | `require_weapon` | `true` | `true` / `false` | Require an equipped firearm or throwable in the right hand (prevents gyro on unarmed NPC focus, fishing rod, and flashlight). |
 | `allow_binoculars` | `false` | `true` / `false` | Also enable gyro when aiming binoculars on foot. |
