@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -16,10 +16,10 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use super::{
-    ENGINE_TIME_MS, LOOK_PULL_CALLS, evaluate_aim_eligibility, extract_call_target, peek,
-    share_latched, splice_call_in_qword, state, zoom_factor,
+    ENGINE_TIME_MS, LOOK_PULL_CALLS, effective_zoom_factor, evaluate_aim_eligibility,
+    extract_call_target, peek, share_latched, splice_call_in_qword, state,
 };
-use crate::config::LIVE_CONFIG;
+use crate::config::{ControllerToggle, LIVE_CONFIG};
 use crate::dualsense::win_hid;
 use crate::gyro::ATOMIC_DELTA;
 use crate::log;
@@ -34,12 +34,13 @@ static SAVED_QWORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static PATCHED_QWORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static INSTALLED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-/// Toggle hotkey state (defaults to enabled).
+/// Toggle hotkey / controller-button state (defaults to enabled).
 static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(true);
 static HOTKEY_PREV_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// Diagnostics state transition tracking.
 static LAST_AIMING: AtomicBool = AtomicBool::new(false);
+static LAST_LOGGED_FOV_BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Multi-camera same-tick delta latch: `(block, when_us, engine_ms, dh_bits, dp_bits)`.
 static LATCH: std::sync::Mutex<(usize, u64, u32, u32, u32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
@@ -50,17 +51,31 @@ fn now_us() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
 }
 
-fn update_hotkey(toggle_vk: u32) -> bool {
-    if toggle_vk == 0 || toggle_vk > 0xFF {
-        return true;
+fn update_hotkey(
+    toggle_vk: u32,
+    window_focused: bool,
+    pad_toggled: bool,
+    controller_toggle: ControllerToggle,
+) -> bool {
+    if !window_focused || toggle_vk == 0 || toggle_vk > 0xFF {
+        HOTKEY_PREV_DOWN.store(false, Ordering::Relaxed);
+    } else {
+        let down = unsafe { (GetAsyncKeyState(toggle_vk as i32) as u16) & 0x8000 != 0 };
+        let was_down = HOTKEY_PREV_DOWN.swap(down, Ordering::Relaxed);
+        if down && !was_down {
+            let now = !HOTKEY_ENABLED.load(Ordering::Relaxed);
+            HOTKEY_ENABLED.store(now, Ordering::Relaxed);
+            log::info(&format!(
+                "hotkey: gyro {} (vk=0x{toggle_vk:02X})",
+                if now { "ENABLED" } else { "PAUSED" }
+            ));
+        }
     }
-    let down = unsafe { (GetAsyncKeyState(toggle_vk as i32) as u16) & 0x8000 != 0 };
-    let was_down = HOTKEY_PREV_DOWN.swap(down, Ordering::Relaxed);
-    if down && !was_down {
+    if pad_toggled && window_focused && controller_toggle == ControllerToggle::Mute {
         let now = !HOTKEY_ENABLED.load(Ordering::Relaxed);
         HOTKEY_ENABLED.store(now, Ordering::Relaxed);
         log::info(&format!(
-            "hotkey: gyro {} (vk=0x{toggle_vk:02X})",
+            "toggle: gyro {} (DualSense Mute button)",
             if now { "ENABLED" } else { "PAUSED" }
         ));
     }
@@ -89,22 +104,62 @@ fn look_pull_common(site_idx: usize, block: usize, flag: usize) -> u64 {
     }
 
     let cfg = LIVE_CONFIG.load();
-    let hotkey_on = update_hotkey(cfg.toggle_vk);
+    let pad_toggled = win_hid::take_pad_toggle_pressed();
     let snap = state::snapshot(base, block, win_hid::hid_l2_analog());
+    let hotkey_on = update_hotkey(
+        cfg.toggle_vk,
+        snap.window_focused,
+        pad_toggled,
+        cfg.controller_toggle,
+    );
     let aiming = evaluate_aim_eligibility(&snap, &cfg, hotkey_on);
+
+    let z30x = peek::rf32(block + 0x30);
+    let z30y = peek::rf32(block + 0x34);
+    let zx = effective_zoom_factor(&cfg, z30x, snap.gameplay_fov_deg);
+    let zy = effective_zoom_factor(&cfg, z30y, snap.gameplay_fov_deg);
 
     win_hid::set_aiming_active(aiming);
     let prev_aiming = LAST_AIMING.swap(aiming, Ordering::Relaxed);
     if prev_aiming != aiming {
+        let next_bits = if aiming {
+            snap.gameplay_fov_deg.map_or(0, f32::to_bits)
+        } else {
+            0
+        };
+        LAST_LOGGED_FOV_BITS.store(next_bits, Ordering::Relaxed);
         log::debug(&format!(
-            "aim state -> {} (weapon={:?}, aim_val={:?}, in_veh={}, locked={}, wheel={})",
+            "aim state -> {} (weapon={:?} hash=0x{:08X} fire_type={}, minigame={}, aim_val={:?}, fov={:?}, z20=({:.2},{:.2}), z30=({:.2},{:.2}), zoom=({:.2},{:.2}), in_veh={}, locked={}, wheel={})",
             if aiming { "ACTIVE" } else { "IDLE" },
             snap.weapon,
+            snap.weapon_hash,
+            snap.weapon_fire_type,
+            snap.minigame_active,
             snap.aim_value,
+            snap.gameplay_fov_deg,
+            peek::rf32(block + 0x20),
+            peek::rf32(block + 0x24),
+            z30x,
+            z30y,
+            zx,
+            zy,
             snap.in_vehicle,
             snap.block_locked,
             snap.radial_wheel,
         ));
+    } else if aiming {
+        if let Some(fov) = snap.gameplay_fov_deg {
+            let prev_bits = LAST_LOGGED_FOV_BITS.load(Ordering::Relaxed);
+            let prev_fov = (prev_bits != 0).then(|| f32::from_bits(prev_bits));
+            if prev_fov.is_none_or(|p| (fov - p).abs() >= 2.0) {
+                LAST_LOGGED_FOV_BITS.store(fov.to_bits(), Ordering::Relaxed);
+                log::debug(&format!(
+                    "scope zoom: fov={fov:.1} deg -> eff_zoom=({zx:.2},{zy:.2}) (z20=({:.2},{:.2}), z30=({z30x:.2},{z30y:.2}))",
+                    peek::rf32(block + 0x20),
+                    peek::rf32(block + 0x24),
+                ));
+            }
+        }
     }
 
     let now = now_us();
@@ -140,8 +195,6 @@ fn look_pull_common(site_idx: usize, block: usize, flag: usize) -> u64 {
         return result;
     }
 
-    let zx = zoom_factor(cfg.zoom_scale, peek::rf32(block + 0x30));
-    let zy = zoom_factor(cfg.zoom_scale, peek::rf32(block + 0x34));
     let dh = dh_raw * zx;
     let dp = dp_raw * zy;
     if !dh.is_finite() || !dp.is_finite() {
@@ -348,6 +401,12 @@ pub fn install_hooks(base: usize, image_size: usize) -> Result<(), String> {
             prev_targets[i],
             prev_targets[i].wrapping_sub(base),
         ));
+    }
+
+    if state::init_fov_reader(base) {
+        log::info("hook: live gameplay FOV reader enabled (optical scope zoom scaling active)");
+    } else {
+        log::info("hook: live gameplay FOV signature mismatch; falling back to LookInputBlock zoom");
     }
 
     Ok(())

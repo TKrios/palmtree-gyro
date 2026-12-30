@@ -123,6 +123,7 @@ pub struct RawImu {
     pub sensor_timestamp: u32,
     pub l2_analog: f32,
     pub l1_held: bool,
+    pub mute_held: bool,
 }
 
 /// Calibrated IMU sample ready for gyro DSP processing.

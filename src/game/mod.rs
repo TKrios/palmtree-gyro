@@ -27,6 +27,14 @@ pub const LOOK_PULL_CALLS: [usize; 2] = [0x0322_0CD3, 0x0420_A142];
 /// Engine millisecond clock (`u32`).
 pub const ENGINE_TIME_MS: usize = 0x0ABB_EF40;
 
+/// Live gameplay camera FOV verification signatures and globals (GTA VI 1.0.2.1).
+pub const CAM_FRAME_GETTER: usize = 0x0507_3C10;
+pub const CAM_FRAME_GETTER_CODE: [u8; 8] = [0x48, 0x8B, 0x05, 0xD1, 0xB0, 0x98, 0x04, 0xC3];
+pub const CAM_FRAME_GLOBAL: usize = 0x099F_ECE8;
+pub const CAM_FOV_LOAD: usize = 0x03CE_2089;
+pub const CAM_FOV_LOAD_CODE: [u8; 8] = [0xC5, 0xFA, 0x10, 0x80, 0xD0, 0x01, 0x00, 0x00];
+pub const CAM_FOV_OFFSET: usize = 0x1D0;
+
 /// UI / pause / HUD state globals.
 pub const UI_FRONTEND_ACTIVE: usize = 0x0984_8C01;
 pub const USER_PAUSE: usize = 0x0ABB_E2E0;
@@ -60,9 +68,19 @@ pub const ECS_INVENTORY_COMP: usize = 0x26;
 /// `INPUT_AIM_IN_AIR`, `INPUT_QUICK_THROW_AIM`).
 pub const ON_FOOT_AIM_ACTIONS: [usize; 5] = [0x034, 0x057, 0x05F, 0x063, 0x06E];
 
+/// Minigame action IDs that suppress gyro even if an aim input stays live.
+pub const FISHING_RESET_CAST: usize = 0x28C;
+pub const FISHING_HOOK: usize = 0x28F;
+pub const FISHING_REEL_HORIZONTAL: usize = 0x292;
+pub const FISHING_REEL_VERTICAL: usize = 0x293;
+pub const POOL_SHOOT_UD: usize = 0x300;
+pub const POOL_ADJUST_AIM_LR: usize = 0x302;
+
 /// Weapon hashes used to distinguish firearms/throwables from unarmed/tools/melee.
 pub const WEAPON_UNARMED: u32 = 0xA271_9263;
 pub const WEAPON_BINOCULARS: u32 = 0x316C_3F7E;
+pub const WEAPON_FLASHLIGHT: u32 = 0x44E7_75A3;
+pub const WEAPON_FISHING_ROD: u32 = 0x6260_CDB7;
 pub const WEAPON_MOLOTOV: u32 = 0x5D20_01C8;
 pub const WEAPON_FLASH_GRENADE: u32 = 0x4D00_BD75;
 pub const WEAPON_STICKY_BOMB: u32 = 0x29D7_F359;
@@ -87,6 +105,10 @@ pub fn classify_weapon(weapon_hash: u32, fire_type: u32) -> WeaponClass {
     if weapon_hash == WEAPON_BINOCULARS {
         return WeaponClass::Binoculars;
     }
+    // Exclude non-weapon gadgets before checking fire_type (fishing rod lure casts can match 2..=5).
+    if matches!(weapon_hash, WEAPON_FISHING_ROD | WEAPON_FLASHLIGHT) {
+        return WeaponClass::MeleeOrGadget;
+    }
     if matches!(
         weapon_hash,
         WEAPON_MOLOTOV | WEAPON_FLASH_GRENADE | WEAPON_STICKY_BOMB | WEAPON_FRAG_GRENADE | WEAPON_DUAL_USE_KNIFE
@@ -107,13 +129,18 @@ pub struct GameSnapshot {
     pub own_pad: bool,
     pub in_vehicle: bool,
     pub block_locked: bool,
+    pub minigame_active: bool,
     pub weapon: WeaponClass,
+    pub weapon_hash: u32,
+    pub weapon_fire_type: u32,
+    pub gameplay_fov_deg: Option<f32>,
     pub aim_value: Option<f32>,
     pub hid_l2_fallback: f32,
 }
 
 /// Strict on-foot weapon-aiming eligibility check.
-/// Never triggers in vehicles, menus, pause, weapon wheel, locked cameras, or while unarmed.
+/// Never triggers in vehicles, menus, pause, weapon wheel, locked cameras, fishing/pool
+/// minigames, blocked weapons, or while unarmed.
 pub fn evaluate_aim_eligibility(snap: &GameSnapshot, cfg: &Config, hotkey_enabled: bool) -> bool {
     if !cfg.enabled || !hotkey_enabled {
         return false;
@@ -125,6 +152,9 @@ pub fn evaluate_aim_eligibility(snap: &GameSnapshot, cfg: &Config, hotkey_enable
         || !snap.own_pad
         || snap.in_vehicle
         || snap.block_locked
+        || snap.minigame_active
+        || snap.weapon_hash == WEAPON_FISHING_ROD
+        || cfg.is_weapon_blocked(snap.weapon_hash)
     {
         return false;
     }
@@ -146,6 +176,57 @@ pub fn zoom_factor(enabled: bool, raw: f32) -> f32 {
         raw
     } else {
         1.0
+    }
+}
+
+/// Computes optical focal-length zoom scaling from live vertical gameplay FOV (degrees):
+/// `clamp((tan(fov/2) / tan(ref_fov/2)) ^ strength, min_scale, 1.0)`.
+pub fn fov_zoom_factor(
+    fov_deg: Option<f32>,
+    ref_fov_deg: f32,
+    strength: f32,
+    min_scale: f32,
+) -> Option<f32> {
+    let fov = fov_deg?;
+    if !fov.is_finite()
+        || !(1.0..=170.0).contains(&fov)
+        || !ref_fov_deg.is_finite()
+        || !(1.0..=170.0).contains(&ref_fov_deg)
+    {
+        return None;
+    }
+    let floor = min_scale.clamp(0.02, 1.0);
+    if !strength.is_finite() || strength <= 0.0 || fov >= ref_fov_deg {
+        return Some(1.0);
+    }
+    let ratio = (fov * 0.5).to_radians().tan() / (ref_fov_deg * 0.5).to_radians().tan();
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let scaled = ratio.powf(strength);
+    scaled.is_finite().then_some(scaled.clamp(floor, 1.0))
+}
+
+/// Combines `LookInputBlock` zoom with live FOV optical scaling using `min(block_z, fov_z)`
+/// so scoped sensitivity tracks real magnification without double-scaling.
+pub fn effective_zoom_factor(
+    cfg: &Config,
+    raw_block_zoom: f32,
+    gameplay_fov_deg: Option<f32>,
+) -> f32 {
+    if !cfg.zoom_scale {
+        return 1.0;
+    }
+    let block_z = zoom_factor(true, raw_block_zoom);
+    let floor = cfg.zoom_min_scale.clamp(0.02, 1.0);
+    match fov_zoom_factor(
+        gameplay_fov_deg,
+        cfg.zoom_reference_fov,
+        cfg.zoom_scale_strength,
+        floor,
+    ) {
+        Some(fov_z) => block_z.min(fov_z).max(floor),
+        None => block_z,
     }
 }
 
@@ -192,7 +273,11 @@ mod tests {
             own_pad: true,
             in_vehicle: false,
             block_locked: false,
+            minigame_active: false,
             weapon: WeaponClass::AimableWeapon,
+            weapon_hash: 0x32E2_EB0A,
+            weapon_fire_type: 2,
+            gameplay_fov_deg: Some(45.0),
             aim_value: Some(1.0),
             hid_l2_fallback: 0.0,
         }
@@ -214,12 +299,38 @@ mod tests {
         assert!(!evaluate_aim_eligibility(&GameSnapshot { weapon: WeaponClass::Unknown, ..ok }, &cfg, true));
 
         // Binoculars follow allow_binoculars setting.
-        let bino = GameSnapshot { weapon: WeaponClass::Binoculars, ..ok };
+        let bino = GameSnapshot {
+            weapon: WeaponClass::Binoculars,
+            weapon_hash: WEAPON_BINOCULARS,
+            weapon_fire_type: 1,
+            ..ok
+        };
         assert!(!evaluate_aim_eligibility(&bino, &cfg, true));
         assert!(evaluate_aim_eligibility(&bino, &Config { allow_binoculars: true, ..cfg }, true));
 
         // Vehicle strictly disables gyro even with aimable weapon & L2 = 1.0.
         assert!(!evaluate_aim_eligibility(&GameSnapshot { in_vehicle: true, ..ok }, &cfg, true));
+
+        // Fishing rod, active minigames, and custom blocked_weapons always disable gyro
+        // even if require_weapon = false.
+        let no_req = Config { require_weapon: false, ..cfg };
+        let rod = GameSnapshot { weapon_hash: WEAPON_FISHING_ROD, ..ok };
+        assert!(!evaluate_aim_eligibility(&rod, &cfg, true));
+        assert!(!evaluate_aim_eligibility(&rod, &no_req, true));
+
+        let minigame = GameSnapshot { minigame_active: true, ..ok };
+        assert!(!evaluate_aim_eligibility(&minigame, &cfg, true));
+        assert!(!evaluate_aim_eligibility(&minigame, &no_req, true));
+
+        let mut blocked_weapons = [0u32; crate::config::MAX_BLOCKED_WEAPONS];
+        blocked_weapons[0] = 0x32E2_EB0A;
+        let blocked_cfg = Config {
+            blocked_weapons,
+            require_weapon: false,
+            ..cfg
+        };
+        assert!(!evaluate_aim_eligibility(&ok, &blocked_cfg, true));
+        assert!(!evaluate_aim_eligibility(&ok, &Config { blocked_weapons, ..cfg }, true));
 
         // UI/pause/wheel/locked/unfocused/cutscene/master switch/hotkey off all block gyro.
         assert!(!evaluate_aim_eligibility(&GameSnapshot { window_focused: false, ..ok }, &cfg, true));
@@ -237,10 +348,14 @@ mod tests {
         let action_zero = GameSnapshot { aim_value: Some(0.0), hid_l2_fallback: 1.0, ..ok };
         assert!(!evaluate_aim_eligibility(&action_zero, &cfg, true));
 
-        // require_weapon = false permits aiming without firearm check.
+        // require_weapon = false permits aiming without firearm check (non-blocked weapon).
         assert!(evaluate_aim_eligibility(
-            &GameSnapshot { weapon: WeaponClass::Unarmed, ..ok },
-            &Config { require_weapon: false, ..cfg },
+            &GameSnapshot {
+                weapon: WeaponClass::Unarmed,
+                weapon_hash: WEAPON_UNARMED,
+                ..ok
+            },
+            &no_req,
             true
         ));
     }
@@ -250,12 +365,63 @@ mod tests {
         assert_eq!(classify_weapon(WEAPON_UNARMED, 0), WeaponClass::Unarmed);
         assert_eq!(classify_weapon(0, 2), WeaponClass::Unarmed);
         assert_eq!(classify_weapon(WEAPON_BINOCULARS, 1), WeaponClass::Binoculars);
+        // Fishing rod & flashlight must stay MeleeOrGadget for every fire_type.
+        for fire_type in 0..=5 {
+            assert_eq!(classify_weapon(WEAPON_FISHING_ROD, fire_type), WeaponClass::MeleeOrGadget);
+            assert_eq!(classify_weapon(WEAPON_FLASHLIGHT, fire_type), WeaponClass::MeleeOrGadget);
+        }
         assert_eq!(classify_weapon(0x1234_5678, 2), WeaponClass::AimableWeapon); // bullets
         assert_eq!(classify_weapon(0x1234_5678, 5), WeaponClass::AimableWeapon); // projectile/spray
         assert_eq!(classify_weapon(WEAPON_FRAG_GRENADE, 0), WeaponClass::AimableWeapon);
         assert_eq!(classify_weapon(WEAPON_MOLOTOV, 0), WeaponClass::AimableWeapon);
         assert_eq!(classify_weapon(WEAPON_DUAL_USE_KNIFE, 1), WeaponClass::AimableWeapon);
         assert_eq!(classify_weapon(0xDEAD_BEEF, 1), WeaponClass::MeleeOrGadget);
+    }
+
+    #[test]
+    fn optical_fov_zoom_and_effective_zoom_avoid_double_scaling() {
+        let cfg = Config::default();
+
+        // Hip-fire / normal ADS at or above reference FOV stays 1.0x.
+        assert_eq!(fov_zoom_factor(Some(60.0), 45.0, 1.0, 0.05), Some(1.0));
+        assert_eq!(fov_zoom_factor(Some(45.0), 45.0, 1.0, 0.05), Some(1.0));
+
+        // Optical tan(fov/2) scaling tracks magnification smoothly.
+        let z35 = fov_zoom_factor(Some(35.0), 45.0, 1.0, 0.05).unwrap();
+        let z22 = fov_zoom_factor(Some(22.0), 45.0, 1.0, 0.05).unwrap();
+        let z12 = fov_zoom_factor(Some(12.0), 45.0, 1.0, 0.05).unwrap();
+        let z6 = fov_zoom_factor(Some(6.0), 45.0, 1.0, 0.05).unwrap();
+        assert!((z35 - 0.761).abs() < 0.01, "z35={z35}");
+        assert!((z22 - 0.469).abs() < 0.01, "z22={z22}");
+        assert!((z12 - 0.254).abs() < 0.01, "z12={z12}");
+        assert!((z6 - 0.127).abs() < 0.01, "z6={z6}");
+
+        // Extreme zoom clamps to min_scale.
+        assert_eq!(fov_zoom_factor(Some(2.0), 45.0, 1.0, 0.05), Some(0.05));
+
+        // Strength exponent shapes the curve.
+        assert_eq!(fov_zoom_factor(Some(12.0), 45.0, 0.0, 0.05), Some(1.0));
+        let z12_soft = fov_zoom_factor(Some(12.0), 45.0, 0.5, 0.05).unwrap();
+        let z12_strong = fov_zoom_factor(Some(12.0), 45.0, 1.5, 0.05).unwrap();
+        assert!(z12_soft > z12 && z12 > z12_strong);
+
+        // Invalid / absent FOV returns None and falls back to LookInputBlock zoom.
+        assert_eq!(fov_zoom_factor(None, 45.0, 1.0, 0.05), None);
+        assert_eq!(fov_zoom_factor(Some(0.0), 45.0, 1.0, 0.05), None);
+        assert_eq!(fov_zoom_factor(Some(f32::NAN), 45.0, 1.0, 0.05), None);
+        assert_eq!(effective_zoom_factor(&cfg, 0.5, None), 0.5);
+
+        // Non-double-scaling: min(block_z, fov_z), not block_z * fov_z.
+        let eff = effective_zoom_factor(&cfg, 0.5, Some(6.0));
+        assert!((eff - z6).abs() < 1e-5, "expected {z6}, got {eff}");
+        assert_eq!(effective_zoom_factor(&cfg, 0.1, Some(6.0)), 0.1);
+        assert_eq!(effective_zoom_factor(&cfg, 0.03, Some(6.0)), 0.05);
+
+        // Disabling zoom_scale returns 1.0 regardless of FOV or block zoom.
+        assert_eq!(
+            effective_zoom_factor(&Config { zoom_scale: false, ..cfg }, 0.5, Some(6.0)),
+            1.0
+        );
     }
 
     #[test]

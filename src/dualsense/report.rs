@@ -84,7 +84,9 @@ pub fn parse_input_report(report: &[u8], bluetooth: bool) -> ParseOutcome {
 
     let l2_analog = f32::from(report[common + 4]) / 255.0;
     let buttons1 = report[common + 8];
+    let buttons2 = report[common + 9];
     let l1_held = (buttons1 & 0x01) != 0;
+    let mute_held = (buttons2 & 0x04) != 0;
 
     let gyro = [
         le_i16(report, common + 15),
@@ -104,6 +106,7 @@ pub fn parse_input_report(report: &[u8], bluetooth: bool) -> ParseOutcome {
         sensor_timestamp,
         l2_analog,
         l1_held,
+        mute_held,
     })
 }
 
@@ -272,11 +275,19 @@ where
 mod tests {
     use super::*;
 
-    fn make_usb_report(gyro: [i16; 3], accel: [i16; 3], ts: u32, l2: u8, buttons1: u8) -> Vec<u8> {
+    fn make_usb_report(
+        gyro: [i16; 3],
+        accel: [i16; 3],
+        ts: u32,
+        l2: u8,
+        buttons1: u8,
+        buttons2: u8,
+    ) -> Vec<u8> {
         let mut r = vec![0u8; 64];
         r[0] = 0x01;
         r[5] = l2;
         r[9] = buttons1;
+        r[10] = buttons2;
         for (i, &g) in gyro.iter().enumerate() {
             r[16 + i * 2..18 + i * 2].copy_from_slice(&g.to_le_bytes());
         }
@@ -287,12 +298,20 @@ mod tests {
         r
     }
 
-    fn make_bt_report(gyro: [i16; 3], accel: [i16; 3], ts: u32, l2: u8, buttons1: u8) -> Vec<u8> {
+    fn make_bt_report(
+        gyro: [i16; 3],
+        accel: [i16; 3],
+        ts: u32,
+        l2: u8,
+        buttons1: u8,
+        buttons2: u8,
+    ) -> Vec<u8> {
         let mut r = vec![0u8; 78];
         r[0] = 0x31;
         r[1] = 0x02;
         r[6] = l2;
         r[10] = buttons1;
+        r[11] = buttons2;
         for (i, &g) in gyro.iter().enumerate() {
             r[17 + i * 2..19 + i * 2].copy_from_slice(&g.to_le_bytes());
         }
@@ -307,7 +326,7 @@ mod tests {
 
     #[test]
     fn parses_usb_0x01_input_report() {
-        let r = make_usb_report([100, -200, 300], [0, 8192, -50], 123_456, 255, 0x01);
+        let r = make_usb_report([100, -200, 300], [0, 8192, -50], 123_456, 255, 0x01, 0x04);
         assert_eq!(
             parse_input_report(&r, false),
             ParseOutcome::Sample(RawImu {
@@ -316,13 +335,14 @@ mod tests {
                 sensor_timestamp: 123_456,
                 l2_analog: 1.0,
                 l1_held: true,
+                mute_held: true,
             })
         );
     }
 
     #[test]
     fn parses_bt_0x31_and_rejects_corrupted_crc() {
-        let mut r = make_bt_report([-50, 400, 12], [10, 8100, 20], 999_999, 128, 0x00);
+        let mut r = make_bt_report([-50, 400, 12], [10, 8100, 20], 999_999, 128, 0x00, 0x04);
         let parsed = parse_input_report(&r, true);
         match parsed {
             ParseOutcome::Sample(s) => {
@@ -331,6 +351,7 @@ mod tests {
                 assert_eq!(s.sensor_timestamp, 999_999);
                 assert!((s.l2_analog - 128.0 / 255.0).abs() < 1e-4);
                 assert!(!s.l1_held);
+                assert!(s.mute_held);
             }
             other => panic!("expected Sample, got {other:?}"),
         }

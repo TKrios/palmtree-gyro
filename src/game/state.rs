@@ -1,31 +1,59 @@
 //! Live game-state snapshot reader for strict on-foot weapon aiming detection.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{
-    ECS_EQUIPPED_COMP, ECS_INVENTORY_COMP, ECS_POOLS, ECS_STRIDE, ECS_TABLE, EXTRA_PAUSE,
+    CAM_FOV_LOAD, CAM_FOV_LOAD_CODE, CAM_FOV_OFFSET, CAM_FRAME_GETTER, CAM_FRAME_GETTER_CODE,
+    CAM_FRAME_GLOBAL, ECS_EQUIPPED_COMP, ECS_INVENTORY_COMP, ECS_POOLS, ECS_STRIDE, ECS_TABLE,
+    EXTRA_PAUSE, FISHING_HOOK, FISHING_REEL_HORIZONTAL, FISHING_REEL_VERTICAL, FISHING_RESET_CAST,
     GAMEPLAY_PAD_OF_PED, GameSnapshot, HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU,
-    HUD_STD_STATE_VFN, LOCAL_PLAYER, MENU_PAUSE, ON_FOOT_AIM_ACTIONS, PAD_ONE, RESOLVE_ACTION,
-    SYS_PAUSE, UI_FRONTEND_ACTIVE, UI_HUD_MGR, UI_MODAL_MGR, USER_PAUSE, VEHICLE_OF_PED,
-    WeaponClass, classify_weapon, peek,
+    HUD_STD_STATE_VFN, LOCAL_PLAYER, MENU_PAUSE, ON_FOOT_AIM_ACTIONS, PAD_ONE, POOL_ADJUST_AIM_LR,
+    POOL_SHOOT_UD, RESOLVE_ACTION, SYS_PAUSE, UI_FRONTEND_ACTIVE, UI_HUD_MGR, UI_MODAL_MGR,
+    USER_PAUSE, VEHICLE_OF_PED, WEAPON_UNARMED, WeaponClass, classify_weapon, peek,
 };
 
 type Guid = (u64, u64);
 
+#[derive(Clone, Copy, Debug)]
+struct WeaponInfo {
+    class: WeaponClass,
+    hash: u32,
+    fire_type: u32,
+}
+
+impl WeaponInfo {
+    const UNKNOWN: Self = Self {
+        class: WeaponClass::Unknown,
+        hash: 0,
+        fire_type: 0,
+    };
+
+    const UNARMED: Self = Self {
+        class: WeaponClass::Unarmed,
+        hash: WEAPON_UNARMED,
+        fire_type: 0,
+    };
+}
+
 struct CachedWeapon {
     guid: Option<Guid>,
-    class: WeaponClass,
+    info: WeaponInfo,
 }
 
 static WEAPON_CACHE: Mutex<CachedWeapon> = Mutex::new(CachedWeapon {
     guid: None,
-    class: WeaponClass::Unknown,
+    info: WeaponInfo::UNKNOWN,
 });
 
-fn is_window_focused() -> bool {
+/// `0` = unchecked, `1` = signatures verified, `2` = mismatch (fall back to `LookInputBlock`).
+static FOV_SIG_STATE: AtomicU8 = AtomicU8::new(0);
+
+/// Returns `true` when the game window currently owns foreground focus.
+pub fn is_window_focused() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
@@ -35,6 +63,40 @@ fn is_window_focused() -> bool {
         GetWindowThreadProcessId(hwnd, &mut pid);
         pid != 0 && pid == GetCurrentProcessId()
     }
+}
+
+/// Verifies the camera frame getter and FOV load instructions before reading live FOV.
+pub fn init_fov_reader(base: usize) -> bool {
+    let mut getter = [0u8; CAM_FRAME_GETTER_CODE.len()];
+    let mut load = [0u8; CAM_FOV_LOAD_CODE.len()];
+    let valid = peek::read_bytes(base + CAM_FRAME_GETTER, &mut getter)
+        && getter == CAM_FRAME_GETTER_CODE
+        && peek::read_bytes(base + CAM_FOV_LOAD, &mut load)
+        && load == CAM_FOV_LOAD_CODE;
+    FOV_SIG_STATE.store(if valid { 1 } else { 2 }, Ordering::Release);
+    valid
+}
+
+fn read_gameplay_fov(base: usize) -> Option<f32> {
+    let sig = match FOV_SIG_STATE.load(Ordering::Acquire) {
+        0 => {
+            if init_fov_reader(base) {
+                1
+            } else {
+                2
+            }
+        }
+        state => state,
+    };
+    if sig != 1 {
+        return None;
+    }
+    let frame = peek::r64(base + CAM_FRAME_GLOBAL);
+    if !peek::ptr_ok(frame) {
+        return None;
+    }
+    let fov = peek::rf32(frame + CAM_FOV_OFFSET);
+    (fov.is_finite() && (1.0..=170.0).contains(&fov)).then_some(fov)
 }
 
 fn hud_table(base: usize) -> Option<(usize, usize)> {
@@ -96,22 +158,22 @@ fn ecs_component(base: usize, player: usize, index: usize) -> Option<usize> {
     (peek::ptr_ok(start) && size != 0 && size < 0x10_0000).then_some(start + slot * size)
 }
 
-fn lookup_weapon_in_inventory(base: usize, player: usize, guid: Guid) -> WeaponClass {
+fn lookup_weapon_in_inventory(base: usize, player: usize, guid: Guid) -> WeaponInfo {
     let Some(inv) = ecs_component(base, player, ECS_INVENTORY_COMP) else {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     };
     let tab = peek::r64(peek::r64(inv + 0x18) + 0x10);
     if !peek::ptr_ok(tab) {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     }
     let groups = peek::r32(tab + 0x60) as usize;
     let table = peek::r64(tab + 0x68);
     if groups == 0 || groups > 1024 || !groups.is_power_of_two() || !peek::ptr_ok(table) {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     }
     const GROUP_SIZE: usize = 0x190;
     let Some(raw) = peek::copy(table, groups * GROUP_SIZE) else {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     };
     let rd64 = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap_or([0; 8]));
     for g in 0..groups {
@@ -128,83 +190,124 @@ fn lookup_weapon_in_inventory(base: usize, player: usize, guid: Guid) -> WeaponC
             }
             let item = rd64(e + 16) as usize;
             if !peek::ptr_ok(item) {
-                return WeaponClass::Unknown;
+                return WeaponInfo::UNKNOWN;
             }
             let eq = peek::r64(item + 0x78);
             let def = if peek::ptr_ok(eq) { peek::r64(eq + 0x28) } else { 0 };
             let info = if peek::ptr_ok(def) { peek::r64(def + 0x10) } else { 0 };
             if !peek::ptr_ok(info) {
-                return WeaponClass::Unknown;
+                return WeaponInfo::UNKNOWN;
             }
-            let weapon_hash = peek::r32(info + 0x20);
+            let hash = peek::r32(info + 0x20);
             let fire_type = peek::r32(info + 0x370);
-            return classify_weapon(weapon_hash, fire_type);
+            let class = classify_weapon(hash, fire_type);
+            return WeaponInfo {
+                class,
+                hash,
+                fire_type,
+            };
         }
     }
-    WeaponClass::Unknown
+    WeaponInfo::UNKNOWN
 }
 
-fn read_weapon_class(base: usize, player: usize) -> WeaponClass {
+fn read_weapon_info(base: usize, player: usize) -> WeaponInfo {
     let Some(equipment) = ecs_component(base, player, ECS_EQUIPPED_COMP) else {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     };
     let owner = peek::r64(equipment + 0x10);
     if !peek::ptr_ok(owner) {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     }
     // Loadout slot 0 (right hand): current item pointer at record + 8.
     let current = peek::r64(owner + 0x58 + 0x30 + 8);
     if current == 0 {
         if let Ok(mut cache) = WEAPON_CACHE.try_lock() {
             cache.guid = None;
-            cache.class = WeaponClass::Unarmed;
+            cache.info = WeaponInfo::UNARMED;
         }
-        return WeaponClass::Unarmed;
+        return WeaponInfo::UNARMED;
     }
     if !peek::ptr_ok(current) {
-        return WeaponClass::Unknown;
+        return WeaponInfo::UNKNOWN;
     }
     let lo = peek::r64(current) as u64;
     let hi = peek::r64(current + 8) as u64;
     if lo == 0 && hi == 0 {
-        return WeaponClass::Unarmed;
+        if let Ok(mut cache) = WEAPON_CACHE.try_lock() {
+            cache.guid = None;
+            cache.info = WeaponInfo::UNARMED;
+        }
+        return WeaponInfo::UNARMED;
     }
     let guid = (lo, hi);
     if let Ok(cache) = WEAPON_CACHE.try_lock() {
-        if cache.guid == Some(guid) {
-            return cache.class;
+        if cache.guid == Some(guid) && cache.info.class != WeaponClass::Unknown {
+            return cache.info;
         }
     }
-    let class = lookup_weapon_in_inventory(base, player, guid);
-    if let Ok(mut cache) = WEAPON_CACHE.try_lock() {
-        cache.guid = Some(guid);
-        cache.class = class;
+    let info = lookup_weapon_in_inventory(base, player, guid);
+    // Avoid caching Unknown so a transient weapon-switch inventory lag recovers on the next frame.
+    if info.class != WeaponClass::Unknown {
+        if let Ok(mut cache) = WEAPON_CACHE.try_lock() {
+            cache.guid = Some(guid);
+            cache.info = info;
+        }
     }
-    class
+    info
 }
 
-fn read_aim_value(base: usize) -> Option<f32> {
+fn resolve_action_ptr(base: usize, action_id: usize) -> Option<usize> {
     let pad = base + PAD_ONE;
     let actions = peek::r64(pad + 0x308);
     if !peek::ptr_ok(actions) {
         return None;
     }
     let scheme = peek::r8(pad + 0x2A45);
+    let binding = pad + 0x2A50 + 4 * action_id;
+    let index = peek::r16(binding);
+    let binding_scheme = peek::r8(binding + 2);
+    if index == 0 || binding_scheme == 0 {
+        return None;
+    }
     let resolve: unsafe extern "system" fn(usize, u8, u16, u8) -> usize =
         unsafe { std::mem::transmute(base + RESOLVE_ACTION) };
+    let action = unsafe { resolve(actions, scheme, index, binding_scheme) };
+    peek::ptr_ok(action).then_some(action)
+}
 
+fn is_action_active(base: usize, action_id: usize) -> bool {
+    let Some(action) = resolve_action_ptr(base, action_id) else {
+        return false;
+    };
+    let count = peek::r32(action + 0x04) as usize;
+    let array = peek::r64(action + 0x08);
+    if count == 0 || count > 8 || !peek::ptr_ok(array) {
+        return false;
+    }
+    (0..count).any(|i| {
+        let mapping = peek::r64(array + 8 * i);
+        peek::ptr_ok(mapping) && peek::r8(mapping + 0x41) == 1
+    })
+}
+
+fn is_minigame_active(base: usize) -> bool {
+    let fishing = (is_action_active(base, FISHING_REEL_HORIZONTAL)
+        && is_action_active(base, FISHING_REEL_VERTICAL))
+        || is_action_active(base, FISHING_RESET_CAST)
+        || is_action_active(base, FISHING_HOOK);
+    if fishing {
+        return true;
+    }
+    is_action_active(base, POOL_SHOOT_UD) && is_action_active(base, POOL_ADJUST_AIM_LR)
+}
+
+fn read_aim_value(base: usize) -> Option<f32> {
     let mut max_val: Option<f32> = None;
     for &id in &ON_FOOT_AIM_ACTIONS {
-        let binding = pad + 0x2A50 + 4 * id;
-        let index = peek::r16(binding);
-        let binding_scheme = peek::r8(binding + 2);
-        if index == 0 || binding_scheme == 0 {
+        let Some(action) = resolve_action_ptr(base, id) else {
             continue;
-        }
-        let action = unsafe { resolve(actions, scheme, index, binding_scheme) };
-        if !peek::ptr_ok(action) {
-            continue;
-        }
+        };
         let val = peek::rf32(action + 0xD0 + 0x14);
         if val.is_finite() && (0.0..=1.1).contains(&val) {
             max_val = Some(max_val.map_or(val, |prev| prev.max(val)));
@@ -267,7 +370,11 @@ pub fn snapshot(base: usize, block: usize, hid_l2_fallback: f32) -> GameSnapshot
             own_pad: false,
             in_vehicle: false,
             block_locked,
+            minigame_active: false,
             weapon: WeaponClass::Unknown,
+            weapon_hash: 0,
+            weapon_fire_type: 0,
+            gameplay_fov_deg: None,
             aim_value: None,
             hid_l2_fallback,
         };
@@ -291,13 +398,19 @@ pub fn snapshot(base: usize, block: usize, hid_l2_fallback: f32) -> GameSnapshot
             own_pad,
             in_vehicle,
             block_locked,
+            minigame_active: false,
             weapon: WeaponClass::Unknown,
+            weapon_hash: 0,
+            weapon_fire_type: 0,
+            gameplay_fov_deg: None,
             aim_value: None,
             hid_l2_fallback,
         };
     }
 
-    let weapon = read_weapon_class(base, player);
+    let weapon_info = read_weapon_info(base, player);
+    let minigame_active = is_minigame_active(base);
+    let gameplay_fov_deg = read_gameplay_fov(base);
     let aim_value = read_aim_value(base);
 
     GameSnapshot {
@@ -308,7 +421,11 @@ pub fn snapshot(base: usize, block: usize, hid_l2_fallback: f32) -> GameSnapshot
         own_pad,
         in_vehicle,
         block_locked,
-        weapon,
+        minigame_active,
+        weapon: weapon_info.class,
+        weapon_hash: weapon_info.hash,
+        weapon_fire_type: weapon_info.fire_type,
+        gameplay_fov_deg,
         aim_value,
         hid_l2_fallback,
     }

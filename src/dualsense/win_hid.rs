@@ -34,7 +34,7 @@ use super::report::{
     sort_paths_usb_first,
 };
 use super::{DualSenseModel, ImuCalibration, ImuSample};
-use crate::config::{LIVE_CONFIG, watcher::ConfigWatcher};
+use crate::config::{ControllerToggle, LIVE_CONFIG, watcher::ConfigWatcher};
 use crate::gyro::{ATOMIC_DELTA, GyroProcessor};
 use crate::log;
 
@@ -47,6 +47,8 @@ static HID_L2_BITS: AtomicU32 = AtomicU32::new(0);
 static CONNECTED_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Set by the game-thread camera hook when on-foot weapon aiming is eligible.
 static AIMING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Edge-triggered DualSense controller toggle request (e.g. Mic Mute button).
+static PAD_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
 /// Shutdown signal for scanner and reader threads.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static NEXT_PAD_ID: AtomicU64 = AtomicU64::new(1);
@@ -65,6 +67,10 @@ static READER_THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 pub fn set_aiming_active(active: bool) {
     AIMING_ACTIVE.store(active, Ordering::Release);
+}
+
+pub fn take_pad_toggle_pressed() -> bool {
+    PAD_TOGGLE_PENDING.swap(false, Ordering::AcqRel)
 }
 
 pub fn hid_l2_analog() -> f32 {
@@ -124,6 +130,7 @@ pub fn start(mut watcher: ConfigWatcher) {
 pub fn stop() {
     STOPPING.store(true, Ordering::Release);
     AIMING_ACTIVE.store(false, Ordering::Release);
+    PAD_TOGGLE_PENDING.store(false, Ordering::Relaxed);
     wake_scan();
 
     // Cancel all in-flight overlapped reads immediately.
@@ -495,6 +502,7 @@ fn reader_loop(
     let start_wall = Instant::now();
     let mut tried_bt_rw_wake = false;
     let mut bad_crc_logged = false;
+    let mut prev_mute_held: Option<bool> = None;
 
     while !STOPPING.load(Ordering::Acquire) {
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -572,6 +580,16 @@ fn reader_loop(
 
                 HID_L2_BITS.store(raw.l2_analog.to_bits(), Ordering::Relaxed);
 
+                let cfg = LIVE_CONFIG.load();
+                let mute_rising = matches!(prev_mute_held, Some(false)) && raw.mute_held;
+                prev_mute_held = Some(raw.mute_held);
+                if mute_rising
+                    && cfg.controller_toggle == ControllerToggle::Mute
+                    && crate::game::state::is_window_focused()
+                {
+                    PAD_TOGGLE_PENDING.store(true, Ordering::Release);
+                }
+
                 let sample = ImuSample {
                     gyro_rad_s: calibration.gyro_to_rad_s(raw.gyro),
                     accel_g: calibration.accel_to_g(raw.accel),
@@ -579,7 +597,6 @@ fn reader_loop(
                     l2_analog: raw.l2_analog,
                     l1_held: raw.l1_held,
                 };
-                let cfg = LIVE_CONFIG.load();
                 let aiming = AIMING_ACTIVE.load(Ordering::Acquire);
                 let now_us = now.duration_since(start_wall).as_micros() as u64;
                 if let Some((dh, dp)) = processor.process_sample(&sample, &cfg, aiming, now_us) {

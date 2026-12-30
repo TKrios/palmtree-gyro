@@ -77,28 +77,39 @@ impl DriftTracker {
         }
     }
 
-    pub fn apply(&mut self, raw_gyro: [f32; 3], accel_g: [f32; 3], dt_s: f32, enabled: bool) -> [f32; 3] {
+    pub fn apply(
+        &mut self,
+        raw_gyro: [f32; 3],
+        accel_g: [f32; 3],
+        dt_s: f32,
+        enabled: bool,
+        allow_adapt: bool,
+    ) -> [f32; 3] {
         if !enabled {
             self.still_time_s = 0.0;
             return raw_gyro;
         }
-        let gyro_mag = vec_norm(raw_gyro);
-        let accel_mag = vec_norm(accel_g);
-        let is_still = gyro_mag.is_finite()
-            && accel_mag.is_finite()
-            && gyro_mag < DRIFT_STILL_GYRO_RAD_S
-            && (accel_mag - 1.0).abs() < DRIFT_ACCEL_TOL_G;
-
-        if is_still {
-            self.still_time_s = (self.still_time_s + dt_s.max(0.0)).min(10.0);
-            if self.still_time_s >= DRIFT_SETTLE_TIME_S {
-                for i in 0..3 {
-                    self.bias[i] = (self.bias[i] + DRIFT_EMA_ALPHA * (raw_gyro[i] - self.bias[i]))
-                        .clamp(-DRIFT_MAX_BIAS_RAD_S, DRIFT_MAX_BIAS_RAD_S);
-                }
-            }
-        } else {
+        if !allow_adapt {
             self.still_time_s = 0.0;
+        } else {
+            let gyro_mag = vec_norm(raw_gyro);
+            let accel_mag = vec_norm(accel_g);
+            let is_still = gyro_mag.is_finite()
+                && accel_mag.is_finite()
+                && gyro_mag < DRIFT_STILL_GYRO_RAD_S
+                && (accel_mag - 1.0).abs() < DRIFT_ACCEL_TOL_G;
+
+            if is_still {
+                self.still_time_s = (self.still_time_s + dt_s.max(0.0)).min(10.0);
+                if self.still_time_s >= DRIFT_SETTLE_TIME_S {
+                    for i in 0..3 {
+                        self.bias[i] = (self.bias[i] + DRIFT_EMA_ALPHA * (raw_gyro[i] - self.bias[i]))
+                            .clamp(-DRIFT_MAX_BIAS_RAD_S, DRIFT_MAX_BIAS_RAD_S);
+                    }
+                }
+            } else {
+                self.still_time_s = 0.0;
+            }
         }
 
         [
@@ -256,9 +267,13 @@ impl GyroProcessor {
         now_us: u64,
     ) -> Option<(f32, f32)> {
         let up = self.gravity.update(sample.accel_g);
-        let gyro = self
-            .drift
-            .apply(sample.gyro_rad_s, sample.accel_g, sample.dt_s, cfg.auto_calibrate_drift);
+        let gyro = self.drift.apply(
+            sample.gyro_rad_s,
+            sample.accel_g,
+            sample.dt_s,
+            cfg.auto_calibrate_drift,
+            !aiming,
+        );
 
         let (can_emit, entered) = self.gate.step(aiming, now_us, cfg.ads_settle_ms);
         if entered || !aiming {
@@ -436,9 +451,35 @@ mod tests {
         let constant_bias = [0.012, -0.018, 0.006];
         let mut last = constant_bias;
         for _ in 0..800 {
-            last = drift.apply(constant_bias, [0.0, 1.0, 0.0], 0.004, true);
+            last = drift.apply(constant_bias, [0.0, 1.0, 0.0], 0.004, true, true);
         }
         assert!(last.iter().all(|v| v.abs() < 0.003), "residual bias too large: {last:?}");
+    }
+
+    #[test]
+    fn drift_tracker_pauses_adaptation_while_aiming() {
+        let mut drift = DriftTracker::new();
+        let constant_bias = [0.012, -0.018, 0.006];
+        for _ in 0..800 {
+            drift.apply(constant_bias, [0.0, 1.0, 0.0], 0.004, true, true);
+        }
+        let learned = drift.bias();
+
+        // Slow scoped pan (< DRIFT_STILL_GYRO_RAD_S) while aiming must NOT alter bias.
+        let pan = [
+            constant_bias[0],
+            constant_bias[1] + 0.025,
+            constant_bias[2],
+        ];
+        let mut out = pan;
+        for _ in 0..500 {
+            out = drift.apply(pan, [0.0, 1.0, 0.0], 0.004, true, false);
+        }
+        assert_eq!(drift.bias(), learned, "bias shifted while aiming");
+        assert!(
+            (out[1] - 0.025).abs() < 0.003,
+            "slow pan was attenuated while aiming: {out:?}"
+        );
     }
 
     #[test]
