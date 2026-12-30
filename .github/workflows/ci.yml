@@ -80,21 +80,30 @@ jobs:
           DLL_SIZE=$(stat -c%s dist/palmtree_gyro.dll)
           ZIP_SHA=$(sha256sum "$ZIP" | awk '{print $1}')
           DLL_SHA=$(sha256sum dist/palmtree_gyro.dll | awk '{print $1}')
+          KIND="Release"
+          RELEASE_ARGS=(--title "Palmtree Gyro $TAG" --notes-file release_notes.md)
+          if [[ "$TAG" == *-* ]]; then
+            KIND="Pre-release"
+            RELEASE_ARGS+=(--prerelease)
+          fi
           cat > release_notes.md <<EOF
-          Release of **Palmtree Gyro** (\`${TAG}\`) — direct 1:1 **DualSense** and **DualSense Edge** gyro aiming for **GTA VI on PC** (Xbox Series 1.0.2.1 \`game_scarlett_master.exe\` compatibility runtimes).
+          ${KIND} of **Palmtree Gyro** (\`${TAG}\`) — direct 1:1 **DualSense** and **DualSense Edge** gyro aiming for **GTA VI on PC** (Xbox Series 1.0.2.1 \`game_scarlett_master.exe\` compatibility runtimes).
 
           ## Highlights
           - **Direct 1:1 camera injection** via \`LOOK_PULL\` call-site chaining (\`0x0322_0CD3\` & \`0x0420_A142\`) with zero right-stick emulation.
-          - **Strictly on-foot weapon aiming** — stays disabled in vehicles, menus, pause screens, weapon wheels, cutscenes, and while unarmed (such as NPC focus/dialogue).
+          - **Strictly on-foot weapon aiming** — stays disabled in vehicles, menus, pause screens, weapon wheels, cutscenes, fishing/pool minigames, non-weapon gadgets (fishing rod, flashlight), custom \`[aiming] blocked_weapons\`, and while unarmed (such as NPC focus/dialogue).
+          - **Optical live-FOV scope zoom scaling** (\`zoom_reference_fov = 45.0\`, \`zoom_scale_strength = 1.2\`, \`zoom_min_scale = 0.05\`) combined with \`LookInputBlock\` zoom without double-scaling.
+          - **Tuned default aiming feel** (\`sensitivity = 0.85\`, \`vertical_ratio = 0.55\`, \`aim_threshold = 0.05\`).
+          - **On-the-fly DualSense Mic Mute toggle** (\`controller_toggle = mute\` by default, 250 ms debounced; set \`none\` to disable).
           - **Full Tequila coexistence** (Classic & Native) — shared read-only HID access (\`GENERIC_READ\`, \`FILE_SHARE_READ | FILE_SHARE_WRITE\`) preserves adaptive triggers, haptics, rumble, lightbar, speaker, mouse look, and \`truekeys\`.
           - **DualSense & DualSense Edge over USB and Bluetooth** — factory calibration (\`0x05\`), 3 MHz hardware sensor timestamps, Bluetooth \`0x31\` CRC-32 verification, and USB/Bluetooth MAC deduplication.
-          - **World-space yaw + DSP** — gravity-compensated yaw, stationary auto-zero drift cancellation, continuous deadzone, 4-sample soft tiered smoothing, scope/camera zoom scaling, and ADS settle delay (\`ads_settle_ms\`).
+          - **World-space yaw + DSP** — gravity-compensated yaw, stationary auto-zero drift cancellation (paused while aiming), continuous deadzone, 4-sample soft tiered smoothing, and ADS settle delay (\`ads_settle_ms\`).
           - **Hot-reloading \`palmtree_gyro.ini\`** beside \`palmtree_gyro.dll\` (~1 s reload).
           - **Standalone zero-dependency DLL** — native Windows MSVC build importing only built-in Windows system libraries.
 
           ## Installation
           1. Download **\`${ZIP}\`** below and extract it.
-          2. Copy \`palmtree_gyro.dll\` (and optionally \`palmtree_gyro.ini\`, which is also auto-created on first launch) into your launcher's \`mods\\\` folder (e.g. \`<Tequila>\\mods\\\`).
+          2. Close GTA VI and copy \`palmtree_gyro.dll\` and \`palmtree_gyro.ini\` into your launcher's \`mods\\\` folder (e.g. \`<Tequila>\\mods\\\`), overwriting **both** files when upgrading so the updated defaults take effect.
           3. Connect your DualSense or DualSense Edge via USB or Bluetooth and launch GTA VI (**Free Aim** recommended).
 
           ## Compatibility
@@ -112,4 +121,4 @@ jobs:
           ${DLL_SHA}  palmtree_gyro.dll
           \`\`\`
           EOF
-          gh release create "$TAG" "$ZIP" -R "$GITHUB_REPOSITORY" --title "Palmtree Gyro $TAG" --notes-file release_notes.md
+          gh release create "$TAG" "$ZIP" -R "$GITHUB_REPOSITORY" "${RELEASE_ARGS[@]}"
