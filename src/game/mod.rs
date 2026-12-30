@@ -412,9 +412,16 @@ mod tests {
         assert_eq!(effective_zoom_factor(&cfg, 0.5, None), 0.5);
 
         // Non-double-scaling: min(block_z, fov_z), not block_z * fov_z.
+        let z6_default = fov_zoom_factor(
+            Some(6.0),
+            cfg.zoom_reference_fov,
+            cfg.zoom_scale_strength,
+            cfg.zoom_min_scale,
+        )
+        .unwrap();
         let eff = effective_zoom_factor(&cfg, 0.5, Some(6.0));
-        assert!((eff - z6).abs() < 1e-5, "expected {z6}, got {eff}");
-        assert_eq!(effective_zoom_factor(&cfg, 0.1, Some(6.0)), 0.1);
+        assert!((eff - z6_default).abs() < 1e-5, "expected {z6_default}, got {eff}");
+        assert_eq!(effective_zoom_factor(&cfg, 0.06, Some(6.0)), 0.06);
         assert_eq!(effective_zoom_factor(&cfg, 0.03, Some(6.0)), 0.05);
 
         // Disabling zoom_scale returns 1.0 regardless of FOV or block zoom.

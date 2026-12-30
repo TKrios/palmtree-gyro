@@ -104,12 +104,12 @@ impl Default for Config {
             controller_toggle: ControllerToggle::Mute,
             debug_log: false,
 
-            sensitivity: 1.5,
-            vertical_ratio: 0.85,
+            sensitivity: 0.85,
+            vertical_ratio: 0.55,
             yaw_space: YawSpace::World,
             zoom_scale: true,
             zoom_reference_fov: 45.0,
-            zoom_scale_strength: 1.0,
+            zoom_scale_strength: 1.2,
             zoom_min_scale: 0.05,
             invert_x: false,
             invert_y: false,
@@ -251,12 +251,12 @@ impl SharedConfig {
             controller_toggle: AtomicU8::new(ControllerToggle::Mute as u8),
             debug_log: AtomicBool::new(false),
 
-            sensitivity: AtomicU32::new(1.5f32.to_bits()),
-            vertical_ratio: AtomicU32::new(0.85f32.to_bits()),
+            sensitivity: AtomicU32::new(0.85f32.to_bits()),
+            vertical_ratio: AtomicU32::new(0.55f32.to_bits()),
             yaw_space: AtomicU8::new(YawSpace::World as u8),
             zoom_scale: AtomicBool::new(true),
             zoom_reference_fov: AtomicU32::new(45.0f32.to_bits()),
-            zoom_scale_strength: AtomicU32::new(1.0f32.to_bits()),
+            zoom_scale_strength: AtomicU32::new(1.2f32.to_bits()),
             zoom_min_scale: AtomicU32::new(0.05f32.to_bits()),
             invert_x: AtomicBool::new(false),
             invert_y: AtomicBool::new(false),
@@ -576,7 +576,7 @@ mod tests {
         assert!((cfg.sensitivity - 1.8).abs() < 1e-6);
         assert_eq!(cfg.controller_toggle, ControllerToggle::Mute);
         assert_eq!(cfg.zoom_reference_fov, 45.0);
-        assert_eq!(cfg.zoom_scale_strength, 1.0);
+        assert_eq!(cfg.zoom_scale_strength, 1.2);
         assert_eq!(cfg.zoom_min_scale, 0.05);
         assert_eq!(cfg.blocked_weapons, [0; MAX_BLOCKED_WEAPONS]);
     }

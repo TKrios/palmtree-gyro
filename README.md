@@ -64,12 +64,12 @@ Edit `palmtree_gyro.ini` beside `palmtree_gyro.dll` at any time — changes hot-
 
 | Key | Default | Range / Values | Description |
 | --- | --- | --- | --- |
-| `sensitivity` | `1.5` | `0.05`–`20.0` | Natural sensitivity scale (`1.0` = 1:1 physical angle to camera angle). |
-| `vertical_ratio` | `0.85` | `0.10`–`4.0` | Vertical sensitivity multiplier relative to horizontal. |
+| `sensitivity` | `0.85` | `0.05`–`20.0` | Natural sensitivity scale (`1.0` = 1:1 physical angle to camera angle; `0.85` = calmer default). |
+| `vertical_ratio` | `0.55` | `0.10`–`4.0` | Vertical sensitivity multiplier relative to horizontal (`0.55` matches 16:9 feel and wrist pitch). |
 | `yaw_space` | `world` | `world` \| `yaw` \| `roll` \| `combined` | Horizontal yaw projection (`world` = gravity-compensated world-up axis, recommended). |
 | `zoom_scale` | `true` | `true` / `false` | Scale gyro speed with scope/camera zoom using live gameplay FOV and `LookInputBlock` zoom (takes the smaller multiplier without double-scaling). |
 | `zoom_reference_fov` | `45.0` | `20.0`–`90.0` | Vertical FOV (degrees) where optical scope scaling begins. `45.0` keeps normal over-the-shoulder ADS at `1.0x`. |
-| `zoom_scale_strength` | `1.0` | `0.0`–`2.0` | Exponent for optical `tan(fov/2)` scaling (`1.0` = exact focal-length match, `< 1.0` faster scoped flicks, `> 1.0` slower precision sniping). |
+| `zoom_scale_strength` | `1.2` | `0.0`–`2.0` | Exponent for optical `tan(fov/2)` scaling (`1.2` = extra-steady scopes, `1.0` = exact focal-length match, `< 1.0` faster scoped flicks). |
 | `zoom_min_scale` | `0.05` | `0.02`–`1.0` | Minimum zoom multiplier floor so extreme sniper magnification never feels frozen. |
 | `invert_x` | `false` | `true` / `false` | Invert horizontal gyro axis. |
 | `invert_y` | `false` | `true` / `false` | Invert vertical gyro axis. |
